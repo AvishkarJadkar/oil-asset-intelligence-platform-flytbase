@@ -5,7 +5,7 @@ import urllib.error
 from datetime import datetime, timedelta
 import agent_tools
 import a2ui_builder
-from final_questions_handler import handle_final_question
+from field_analysis import answer_field_question
 
 OLLAMA_API_BASE = "http://127.0.0.1:11434"
 MODEL_NAME = "gemma4:e4b"
@@ -204,7 +204,7 @@ class CopilotEngine:
         if w_m: weeks = int(w_m.group(1))
         m_m = re.search(r'(\d+)\s+months?', text, re.IGNORECASE)
         if m_m: months = int(m_m.group(1))
-        y_m = re.search(r'\b(202[2-6])\b', text)
+        y_m = re.search(r'\b(20\d\d)\b', text)
         if y_m: year = int(y_m.group(1))
 
         well_type = None
@@ -290,7 +290,7 @@ class CopilotEngine:
                          'field overview', 'field summary', 'total wells', 'field-wide']
         prod_signals = ['producing', 'down', 'status', 'active', 'inactive', 'production rate']
         if sum(1 for s in field_signals if s in q_lower) >= 1:
-            if sum(1 for s in prod_signals if s in q_lower) >= 1:
+            if not aid and not area and sum(1 for s in prod_signals if s in q_lower) >= 1:
                 scores['field_status'] += 11
             else:
                 scores['field_stats'] += 8
@@ -311,9 +311,10 @@ class CopilotEngine:
             trend_signals = ['line chart', 'chart', 'trend', 'history', 'over time', 'over weeks',
                              'temperature over', 'thermal trend', 'week']
             if sum(1 for s in trend_signals if s in q_lower) >= 1 or ent.get('weeks'):
-                scores['well_trend'] += 10
-            if any(w in q_lower for w in ('downtime', 'days down', 'out of service', 'offline days')):
-                scores['well_downtime'] += 10
+                scores['well_trend'] += 14 if 'chart' in q_lower or 'trend' in q_lower else 10
+            if any(w in q_lower for w in ('downtime', 'days down', 'out of service', 'offline days')) or \
+               re.search(r'how (?:many days|long) (?:was|has|were)\b.*\bdown\b', q_lower):
+                scores['well_downtime'] += 12
             if any(w in q_lower for w in ('spill', 'leak', 'discharge', 'crude release')):
                 scores['well_spills'] += 10
             if any(w in q_lower for w in ('rule', 'broken', 'compliance', 'violation', 'sop', 'breach', 'regulatory')):
@@ -365,10 +366,10 @@ class CopilotEngine:
 
         aid = ent["asset_id"]
         area = ent["area_name"]
-        # Specialized handler for test-data final evaluation questions (Q1 - Q11)
-        final_res = handle_final_question(user_id, question, history)
-        if final_res:
-            return final_res
+        # Questions that combine several record types with a written rule
+        field_answer = answer_field_question(user_id, question, history)
+        if field_answer:
+            return field_answer
 
         intent = self.classify_intent(q_lower, ent)
 
@@ -379,7 +380,7 @@ class CopilotEngine:
             user_info = agent_tools.execute_query("SELECT name, role FROM users WHERE name = ?", (user_id,))
             role_title = user_info[0]["role"].replace("_", " ").title() if user_info else "Field Engineer"
             ans = (
-                f"Hello **{user_id}**! I am your **Asset Intelligence Copilot**, monitoring 200 oil wells.\n\n"
+                f"Hello **{user_id}**! I am your **Asset Intelligence Copilot**, monitoring {agent_tools.execute_query('SELECT COUNT(*) AS n FROM wells')[0]['n']} oil wells.\n\n"
                 f"As **{role_title}**, you can ask me:\n"
                 f"- **Well Status:** *\"Is WELL-0001 producing?\"*\n"
                 f"- **Area Overview:** *\"Show all wells in Northeast Block 8\"*\n"
@@ -421,20 +422,26 @@ class CopilotEngine:
             temp_match = re.search(r'(\d+(?:\.\d+)?)\s*\xb0?c', q_lower)
             if temp_match:
                 val = temp_match.group(1)
-                status_data = agent_tools.get_well_status(aid)
-                insp = status_data["latest_inspection"]
+                well = agent_tools.execute_query("SELECT * FROM wells WHERE asset_id = ?", (aid,))
+                well = well[0] if well else None
+                insp = agent_tools.find_inspection(aid, q)
+                if not insp:
+                    return {"answer": f"I can't find an inspection of **{aid}** on that date, so nothing was changed.",
+                            "visual_type": None, "visual_data": None, "citations": ["inspections.jsonl"]}
                 insp_id = insp["inspection_id"]
+                remark = f"\n- **Check this:** the same inspection notes *\"{insp['notes']}\"* Please confirm the correction." if insp["notes"] else ""
                 agent_tools.record_correction(user_id=user_id, asset_id=aid, inspection_id=insp_id,
                                               field_name="wellhead_temp_c", corrected_value=val, reason=q, scope="well")
                 diff = round(float(val) - insp["ambient_temp_c"], 1)
-                thresh = insp["threshold"]
+                thresh = agent_tools.producing_threshold(agent_tools.well_type_on(well, insp["inspected_at"]))
                 is_prod = diff >= thresh
                 return {
                     "answer": (
                         f"**Correction Recorded for {aid}**\n\n"
                         f"- **Inspection:** {insp_id}\n"
                         f"- **Original:** {insp['wellhead_temp_c']} \u00b0C \u2192 **Corrected:** **{val} \u00b0C** (by {user_id})\n"
-                        f"- **Impact:** Ambient {insp['ambient_temp_c']} \u00b0C, delta +{diff} \u00b0C vs threshold {thresh} \u00b0C \u2192 **{'PRODUCING OIL' if is_prod else 'NOT PRODUCING'}**."
+                        f"- **Impact:** Ambient {insp['ambient_temp_c']} \u00b0C, delta +{diff} \u00b0C vs threshold {thresh} \u00b0C \u2192 **{'PRODUCING OIL' if is_prod else 'NOT PRODUCING'}** at that reading."
+                        + remark
                     ),
                     "visual_type": "status_card",
                     "visual_data": agent_tools.get_well_status(aid),
@@ -448,13 +455,17 @@ class CopilotEngine:
             v_m = re.findall(r'(\d+(?:\.\d+)?)\s*(?:bbl|barrels)', q_lower)
             if v_m:
                 corr_val = v_m[-1]
-                spills_data = agent_tools.get_well_spills(aid, days=120)
-                insp_id = spills_data["spills"][-1]["inspection_id"] if spills_data.get("spills") else "INS-UNKNOWN"
+                spill = agent_tools.find_inspection(aid, q, spill=True)
+                if not spill:
+                    return {"answer": f"I can't find a spill at **{aid}** on that date, so nothing was changed.",
+                            "visual_type": None, "visual_data": None, "citations": ["inspections.jsonl"]}
+                insp_id = spill["inspection_id"]
                 agent_tools.record_correction(user_id=user_id, asset_id=aid, inspection_id=insp_id,
                                               field_name="spill_est_volume_bbl", corrected_value=corr_val, reason=q, scope="well")
                 is_rep = float(corr_val) >= 5.0
                 ans = f"**Spill Volume Correction for {aid}:** Inspection **{insp_id}** updated to **{corr_val} bbl** by {user_id}.\n"
-                ans += ("- **SR-01:** Reportable \u2265 5.0 bbl \u2192 Written notice due within 24h." if is_rep
+                notice_hours = 12 if spill["inspected_at"] >= "2027-01-01" else 24
+                ans += (f"- **SR-01:** Reportable \u2265 5.0 bbl \u2192 Written notice due within {notice_hours}h of discovery." if is_rep
                         else "- Classification: Moderate (< 5.0 bbl).")
                 return {"answer": ans, "visual_type": None, "visual_data": None, "citations": [insp_id, "SOP-SR#SR-01"]}
 
@@ -507,7 +518,7 @@ class CopilotEngine:
         # HEATMAP
         # ================================================================
         if intent == 'heatmap':
-            y_tgt = ent["year"] or 2026
+            y_tgt = ent["year"] or agent_tools.today().year
             hm = agent_tools.get_spills_heatmap(y_tgt)
             total_spills = sum(r.get("Total", 0) for r in hm.get("data", []))
             sorted_areas = sorted(hm.get("data", []), key=lambda r: r.get("Total", 0), reverse=True)
@@ -518,7 +529,7 @@ class CopilotEngine:
 
             summary = (
                 f"**Spill Incident Risk Density ({y_tgt}) — Areas × Months Matrix**\n\n"
-                f"- **Total Validated Spills:** **{total_spills}** across all 4 operational blocks (corrected false positives excluded).\n"
+                f"- **Total Validated Spills:** **{total_spills}** across {len(hm.get('data', []))} areas (corrected false positives excluded).\n"
                 f"- **Highest Incident Density:** **{top_area}** with **{top_cnt} spills**.\n"
                 f"- **Lowest Incident Density:** **{low_area}** with **{low_cnt} spills**.\n\n"
                 f"Interactive 2D spatial-temporal risk matrix rendered below:"
@@ -644,13 +655,15 @@ class CopilotEngine:
                 return {
                     "answer": ("**Operating Manual Thermal Thresholds:**\n\n"
                                "- **T200 Wells:** \u0394T \u2265 15.0 \u00b0C. Below \u2192 non-producing.\n"
-                               "- **T350 Wells:** \u0394T \u2265 20.0 \u00b0C. Deeper formation wells."),
+                               "- **T350 Wells:** \u0394T \u2265 20.0 \u00b0C. Deeper formation wells.\n"
+                               "- **T500 Wells:** \u0394T \u2265 25.0 \u00b0C. Electric submersible pumps."),
                     "visual_type": "table",
                     "visual_data": {"title": "Well Class Thresholds",
                                     "headers": ["Class", "Threshold", "RCA Trigger"],
                                     "rows": [["T200", "\u2265 15.0 \u00b0C", "3 repairs / 12 months"],
-                                             ["T350", "\u2265 20.0 \u00b0C", "3 repairs / 12 months"]]},
-                    "citations": ["OM-T200#Section-4", "OM-T350#Section-4"]
+                                             ["T350", "\u2265 20.0 \u00b0C", "3 repairs / 12 months"],
+                                             ["T500", "\u2265 25.0 \u00b0C", "2 ESP repairs / 12 months"]]},
+                    "citations": ["T200.md", "T350.md", "T500.md"]
                 }
             # Default: SR-01
             return {
@@ -721,7 +734,7 @@ class CopilotEngine:
         # WELL DOWNTIME
         # ================================================================
         if intent == 'well_downtime' and aid:
-            y = ent["year"] or 2025
+            y = ent["year"] or agent_tools.today().year
             dt = agent_tools.get_well_downtime_days(aid, year=y)
             rows = [[r["inspection_id"], r["inspected_at"][:10], f"{r['wellhead_temp_c']} \u00b0C",
                      f"{r['ambient_temp_c']} \u00b0C", f"{r['temp_diff']} \u00b0C"] for r in dt["inspections"]]
@@ -736,7 +749,8 @@ class CopilotEngine:
         # WELL SPILLS
         # ================================================================
         if intent == 'well_spills' and aid:
-            spills_data = agent_tools.get_well_spills(aid, days=ent["days"], years=ent["year"] or 4)
+            span = re.search(r'(\d+) years?', q_lower)
+            spills_data = agent_tools.get_well_spills(aid, days=ent["days"], years=int(span.group(1)) if span else 4)
             rows = [[s["inspection_id"], s["inspected_at"][:10], f"{s['spill_est_volume_bbl']} bbl",
                      f"{s.get('spill_area_pct') or 0}%", s.get("notes") or ""] for s in spills_data.get("spills", [])]
             return {
@@ -934,17 +948,15 @@ class CopilotEngine:
         # AREA: DOWNTIME RANKING
         # ================================================================
         if intent == 'area_downtime_rank' and area:
-            d_rows = agent_tools.execute_query(
-                "SELECT w.asset_id, w.name, w.well_type, "
-                "COALESCE(SUM(julianday(COALESCE(m.completed_at, '2026-10-16T23:59:59')) - julianday(m.started_at)), 0) as downtime_days "
-                "FROM wells w JOIN areas a ON w.area_id = a.area_id "
-                "LEFT JOIN maintenance m ON w.asset_id = m.asset_id AND m.maintenance_type = 'corrective' "
-                "WHERE a.name = ? OR a.area_id = ? "
-                "GROUP BY w.asset_id ORDER BY downtime_days DESC LIMIT 10", (area, area))
+            start = (agent_tools.days_ago(ent["days"]) if ent["days"] else agent_tools.months_ago(ent["months"] or 4))
+            wanted = re.search(r'\b(?:which|top|worst) (\d{1,2})\b', q_lower)
+            d_rows = agent_tools.get_area_downtime_ranking(area, start, int(wanted.group(1)) if wanted else 10)
             chart_data = [{"asset_id": r["asset_id"], "downtime_days": round(float(r["downtime_days"]), 1)} for r in d_rows]
             tbl_rows = [[r["asset_id"], r["name"], r["well_type"], f"{float(r['downtime_days']):.1f} days"] for r in d_rows]
             return {
-                "answer": f"Top downtime ranking for wells in **{area}**:",
+                "answer": (f"**Most downtime in {area} since {start}:** "
+                           + ", ".join(f"{r['asset_id']} ({r['downtime_days']} days)" for r in d_rows)
+                           + ".\n\nEach weekly inspection that found the well not producing counts as 7 days."),
                 "visual_type": "bar_chart",
                 "visual_data": {
                     "title": f"Downtime Ranking (Days) — {area}",
@@ -953,7 +965,7 @@ class CopilotEngine:
                     "data": chart_data,
                     "table": {"headers": ["Well ID", "Name", "Class", "Downtime"], "rows": tbl_rows}
                 },
-                "citations": ["maintenance.jsonl"]
+                "citations": ["inspections.jsonl"]
             }
 
         # ================================================================
@@ -964,10 +976,8 @@ class CopilotEngine:
             center = {"lat": 32.16, "lon": -102.16}
             if area_info:
                 center = {"lat": float(area_info[0]["center_lat"] or 32.16), "lon": float(area_info[0]["center_lon"] or -102.16)}
-            spills = agent_tools.execute_query(
-                "SELECT i.inspection_id, i.asset_id, w.lat, w.lon, i.spill_est_volume_bbl, i.inspected_at "
-                "FROM inspections i JOIN wells w ON i.asset_id = w.asset_id JOIN areas a ON w.area_id = a.area_id "
-                "WHERE (a.name = ? OR a.area_id = ?) AND i.spill_detected = 1", (area, area))
+            window = ent["days"] or 90
+            spills = agent_tools.get_area_real_spills_map(area, window)
             pins = []
             for s in spills:
                 pins.append({
@@ -977,7 +987,7 @@ class CopilotEngine:
                     "description": f"Spill {s['inspection_id']} on {s['inspected_at'][:10]}"
                 })
             return {
-                "answer": f"Found **{len(pins)} verified spill incidents** across **{area}**:",
+                "answer": f"**{area} had {len(pins)} real spills in the last {window} days.** Detections corrected to \"not crude\" are left out.",
                 "visual_type": "map",
                 "visual_data": {
                     "title": f"Spill Map — {area}",
@@ -1045,7 +1055,7 @@ class CopilotEngine:
             return {
                 "answer": (f"**{area} \u2014 Well Inventory ({total} wells)**\n\n"
                            f"- \u2705 **Producing:** {prod_count} ({prod_pct}) | \u274c **Down:** {down_count}\n"
-                           f"- T200 threshold: \u226515\u00b0C | T350 threshold: \u226520\u00b0C"),
+                           f"- T200 threshold: \u226515\u00b0C | T350 threshold: \u226520\u00b0C | T500 threshold: \u226525\u00b0C"),
                 "visual_type": "bar_chart",
                 "visual_data": {
                     "title": f"Well Status Overview \u2014 {area}",

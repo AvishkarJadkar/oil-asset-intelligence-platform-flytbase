@@ -432,7 +432,7 @@ class A2UIRuntime {
         wrap.className = "a2ui-chart-box";
         wrap.innerHTML = `<div class="chart-header">
             <h4>📊 ${props.title || 'Comparative Ranking'}</h4>
-            <span class="chart-badge">Top Assets</span>
+            <span class="chart-badge">${props.series ? "Share by area" : "Top Assets"}</span>
         </div>`;
 
         const canvas = document.createElement("canvas");
@@ -441,14 +441,18 @@ class A2UIRuntime {
 
         setTimeout(() => {
             if (typeof Chart === "undefined") return;
-            const labels = (props.data || []).map(d => d[props.categoryKey || "asset_id"]);
+            const stacked = Boolean(props.series && props.series.length);
+            const labels = stacked ? props.categories : (props.data || []).map(d => d[props.categoryKey || "asset_id"]);
             const values = (props.data || []).map(d => d[props.valueKey || "downtime_days"]);
+            const palette = ['#8b5cf6', '#f59e0b', '#14b8a6', '#3b82f6', '#94a3b8'];
 
             new Chart(canvas, {
                 type: "bar",
                 data: {
                     labels,
-                    datasets: [{
+                    datasets: stacked ? props.series.map((s, i) => ({
+                        label: s.name, data: s.data, backgroundColor: palette[i % palette.length]
+                    })) : [{
                         label: props.valueKey ? props.valueKey.replace("_", " ").toUpperCase() : "VALUE",
                         data: values,
                         backgroundColor: "rgba(139, 92, 246, 0.75)",
@@ -464,8 +468,8 @@ class A2UIRuntime {
                         legend: { labels: { color: "#94a3b8" } }
                     },
                     scales: {
-                        x: { grid: { display: false }, ticks: { color: "#cbd5e1", font: { weight: "600" } } },
-                        y: { grid: { color: "rgba(255,255,255,0.05)" }, ticks: { color: "#64748b" } }
+                        x: { stacked, grid: { display: false }, ticks: { color: "#cbd5e1", font: { weight: "600" } } },
+                        y: { stacked, max: stacked ? 100 : undefined, grid: { color: "rgba(255,255,255,0.05)" }, ticks: { color: "#64748b" } }
                     }
                 }
             });

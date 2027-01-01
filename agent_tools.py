@@ -1,9 +1,23 @@
-import sqlite3
 import json
+import os
 import re
-from datetime import datetime, timedelta
+import sqlite3
+from datetime import date, datetime, timedelta
 
-DB_PATH = "copilot.db"
+DB_PATH = os.environ.get("COPILOT_DB", "asset_copilot.db")
+
+# Degrees above air temperature at which each well type counts as producing (see the manuals).
+PRODUCING_THRESHOLDS = {"T200": 15.0, "T350": 20.0, "T500": 25.0}
+
+def producing_threshold(well_type: str) -> float:
+    return PRODUCING_THRESHOLDS[well_type]
+
+def well_type_on(well: dict, day: str) -> str:
+    """The well's type on a date; a few wells were converted from one type to another."""
+    for span in json.loads(well.get("type_history_json") or "[]"):
+        if span["from"] <= day[:10] and (not span["to"] or day[:10] <= span["to"]):
+            return span["well_type"]
+    return well["well_type"]
 
 def get_db():
     conn = sqlite3.connect(DB_PATH)
@@ -22,6 +36,43 @@ def execute_commit(query, params=()):
         cur.execute(query, params)
         conn.commit()
         return cur.lastrowid
+
+def today() -> date:
+    """'Today' for the loaded dataset: the date of its newest field record."""
+    row = execute_query("""
+        SELECT MAX(d) AS d FROM (
+            SELECT MAX(inspected_at) AS d FROM inspections
+            UNION ALL SELECT MAX(started_at) FROM maintenance
+            UNION ALL SELECT MAX(created_at) FROM context_notes WHERE note_type = 'operator_note')
+    """)[0]
+    return date.fromisoformat(row["d"][:10])
+
+def days_ago(days: int) -> str:
+    return (today() - timedelta(days=days)).isoformat()
+
+def end_of_today() -> str:
+    return today().isoformat() + "T23:59:59"
+
+def months_ago(months: int) -> str:
+    """The same day of the month, a number of months back."""
+    now = today()
+    year, month = divmod(now.year * 12 + now.month - 1 - months, 12)
+    for day in range(now.day, 0, -1):
+        try:
+            return date(year, month + 1, day).isoformat()
+        except ValueError:
+            continue
+
+def find_inspection(asset_id: str, text: str, spill: bool = False):
+    """The inspection a person means: the one on the date they name, else the latest."""
+    sql = "SELECT * FROM inspections WHERE asset_id = ?" + (" AND spill_detected = 1" if spill else "")
+    rows = execute_query(sql + " ORDER BY inspected_at DESC", (asset_id,))
+    named = re.search(r"\b(\d{1,2}) (jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?: (20\d\d))?", text, re.I)
+    if not named:
+        return rows[0] if rows else None
+    day = datetime.strptime(f"{named[1]} {named[2]}", "%d %b").strftime("-%m-%d")
+    return next((r for r in rows if r["inspected_at"][4:10] == day
+                 and (not named[3] or r["inspected_at"][:4] == named[3])), None)
 
 # -----------------
 # Core Domain Tools
@@ -75,7 +126,7 @@ def get_well_status(asset_id: str):
                     pass
 
         temp_diff = round(effective_wellhead_temp - effective_ambient_temp, 2)
-        threshold = 20.0 if well["well_type"] == "T350" else 15.0
+        threshold = producing_threshold(well["well_type"])
         is_producing = bool(temp_diff >= threshold)
 
         # Check latest context notes / planned shutdowns
@@ -89,9 +140,9 @@ def get_well_status(asset_id: str):
         # Check active maintenance
         cur.execute('''
             SELECT * FROM maintenance
-            WHERE asset_id = ? AND (completed_at IS NULL OR completed_at > '2026-10-16T23:59:59')
+            WHERE asset_id = ? AND (completed_at IS NULL OR completed_at > ?)
             ORDER BY started_at DESC
-        ''', (asset_id,))
+        ''', (asset_id, end_of_today()))
         active_repairs = [dict(r) for r in cur.fetchall()]
 
         # Check shared knowledge
@@ -150,7 +201,7 @@ def get_non_producing_wells_in_area(area_name: str):
         non_producing = []
         for r in rows:
             asset_id = r["asset_id"]
-            threshold = 20.0 if r["well_type"] == "T350" else 15.0
+            threshold = producing_threshold(r["well_type"])
 
             # Check corrections on latest inspection
             cur.execute('''
@@ -174,9 +225,9 @@ def get_non_producing_wells_in_area(area_name: str):
                 # Find why: open repair, context note, or no reason recorded
                 cur.execute('''
                     SELECT * FROM maintenance
-                    WHERE asset_id = ? AND (completed_at IS NULL OR completed_at > '2026-10-16T23:59:59')
+                    WHERE asset_id = ? AND (completed_at IS NULL OR completed_at > ?)
                     ORDER BY started_at DESC LIMIT 1
-                ''', (asset_id,))
+                ''', (asset_id, end_of_today()))
                 maint = cur.fetchone()
 
                 cur.execute('''
@@ -232,7 +283,7 @@ def get_wellhead_temp_history(asset_id: str, weeks: int = 13):
         cur = conn.cursor()
         cur.execute("SELECT well_type FROM wells WHERE asset_id = ?", (asset_id,))
         w = cur.fetchone()
-        threshold = 20.0 if (w and w["well_type"] == "T350") else 15.0
+        threshold = producing_threshold(w["well_type"] if w else "T200")
 
         cur.execute('''
             SELECT inspection_id, inspected_at, ambient_temp_c, wellhead_temp_c, temp_diff, producing, notes
@@ -261,11 +312,11 @@ def get_well_spills(asset_id: str, days: int = None, years: int = None):
         params = [asset_id]
 
         if days:
-            cutoff = (datetime.fromisoformat("2026-10-16T23:59:59") - timedelta(days=days)).isoformat()
+            cutoff = days_ago(days)
             query += " AND i.inspected_at >= ?"
             params.append(cutoff)
         elif years:
-            cutoff = (datetime.fromisoformat("2026-10-16T23:59:59") - timedelta(days=years*365)).isoformat()
+            cutoff = days_ago(years*365)
             query += " AND i.inspected_at >= ?"
             params.append(cutoff)
 
@@ -333,7 +384,7 @@ def get_well_downtime_days(asset_id: str, year: int = None, start_date: str = No
             "inspections": non_producing
         }
 
-def get_area_downtime_ranking(area_name: str, start_date: str = "2026-06-16", end_date: str = "2026-10-16T23:59:59", limit: int = 5):
+def get_area_downtime_ranking(area_name: str, start_date: str = None, limit: int = 5):
     """
     Top wells by downtime in an area.
     """
@@ -348,29 +399,29 @@ def get_area_downtime_ranking(area_name: str, start_date: str = "2026-06-16", en
               AND i.inspected_at >= ? AND i.inspected_at <= ?
               AND i.producing = 0
             GROUP BY w.asset_id
-            ORDER BY downtime_days DESC
+            ORDER BY downtime_days DESC, w.asset_id
             LIMIT ?
-        ''', (area_name, area_name, start_date, end_date, limit))
+        ''', (area_name, area_name, start_date or months_ago(4), end_of_today(), limit))
         return [dict(r) for r in cur.fetchall()]
 
-def get_area_real_spills_map(area_name: str, days: int = 90):
+def get_area_real_spills_map(area_name: str = None, days: int = 90, asset_id: str = None):
     """
-    Returns real spills in an area with coordinates for map visual.
+    Returns real spills in an area (or at one well) with coordinates for map visual.
     """
     with get_db() as conn:
         cur = conn.cursor()
-        cutoff = (datetime.fromisoformat("2026-10-16T23:59:59") - timedelta(days=days)).isoformat()
+        cutoff = days_ago(days)
         cur.execute('''
             SELECT i.inspection_id, i.asset_id, w.name as well_name, w.lat, w.lon,
                    i.inspected_at, i.spill_est_volume_bbl, i.spill_area_pct, i.notes
             FROM inspections i
             JOIN wells w ON i.asset_id = w.asset_id
             JOIN areas a ON w.area_id = a.area_id
-            WHERE (a.name = ? OR a.area_id = ?)
+            WHERE (a.name = ? OR a.area_id = ? OR i.asset_id = ?)
               AND i.spill_detected = 1
               AND i.inspected_at >= ?
             ORDER BY i.inspected_at DESC
-        ''', (area_name, area_name, cutoff))
+        ''', (area_name, area_name, asset_id, cutoff))
         rows = [dict(r) for r in cur.fetchall()]
 
         # Filter out corrections
@@ -413,8 +464,8 @@ def get_spills_heatmap(year: int = 2026):
         # Areas
         cur.execute("SELECT name FROM areas ORDER BY area_id")
         areas = [r["name"] for r in cur.fetchall()]
-        months = ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10"]
-        month_names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct"]
+        last_month = today().month if year == today().year else 12
+        month_names = [date(year, m, 1).strftime("%b") for m in range(1, last_month + 1)]
 
         matrix = {a: {m: 0 for m in month_names} for a in areas}
         for r in rows:
@@ -437,7 +488,7 @@ def get_well_rule_breaches(asset_id: str, months: int = 12):
     """
     with get_db() as conn:
         cur = conn.cursor()
-        cutoff = (datetime.fromisoformat("2026-10-16T23:59:59") - timedelta(days=months*30)).isoformat()
+        cutoff = days_ago(months*30)
 
         # Regulatory events
         cur.execute('''
@@ -457,22 +508,35 @@ def get_well_rule_breaches(asset_id: str, months: int = 12):
         reports = [dict(r) for r in cur.fetchall()]
 
         breaches = []
-        # Check SR-01 (>24h to report)
-        for re_ev in reg_events:
-            if re_ev.get("hours_to_report") and re_ev["hours_to_report"] > 24:
-                breaches.append({
-                    "rule": "SR-01",
-                    "description": f"Reported after {re_ev['hours_to_report']} hours (limit 24h). Notice of violation {re_ev['event_id']}, fine USD {re_ev['fine_usd']}, status {re_ev['status']}.",
-                    "status": re_ev["status"],
-                    "event_id": re_ev["event_id"]
-                })
-            elif re_ev["event_type"] == "notice_of_violation" and re_ev["status"] == "open":
-                breaches.append({
-                    "rule": "RC-04",
-                    "description": f"Notice of violation {re_ev['event_id']} requiring response within 30 days is still open.",
-                    "status": "open",
-                    "event_id": re_ev["event_id"]
-                })
+        now = today().isoformat()
+        for spill in get_area_real_spills_map(asset_id=asset_id, days=months * 30):
+            volume, found = spill["spill_est_volume_bbl"] or 0, spill["inspected_at"]
+            if volume < 5:
+                continue
+            related = [e for e in reg_events if e["related_inspection_id"] == spill["inspection_id"]]
+            # SR-01: written notice on time
+            limit = 2 if volume >= 25 else 12 if found >= "2027-01-01" else 24
+            filed = next((e for e in related if e["event_type"] == "spill_report_filed"), None)
+            if not filed or filed["hours_to_report"] > limit:
+                timing = f"reported after {filed['hours_to_report']:g} hours ({filed['event_id']})" if filed else "no written notice on record"
+                breaches.append({"rule": "SR-01", "status": filed["status"] if filed else "open",
+                                 "description": f"The {found[:10]} spill of {volume:g} bbl: {timing}, limit {limit} hours."})
+            # SR-03: clean-up verified by the agency within 60 days
+            due = (date.fromisoformat(found[:10]) + timedelta(days=60)).isoformat()
+            visit = next((e for e in related if e["event_type"] == "site_inspection"), None)
+            if due < now and not (visit and visit["status"] == "closed"):
+                breaches.append({"rule": "SR-03", "status": "open",
+                                 "description": f"Clean-up verification for the {found[:10]} spill was due by {due} and is still open"
+                                                + (f" ({visit['event_id']})." if visit else ", with no agency inspection on record.")})
+        # RC-04: notices answered within 30 days
+        for notice in [e for e in reg_events if e["event_type"] == "notice_of_violation"]:
+            due = (date.fromisoformat(notice["date"][:10]) + timedelta(days=30)).isoformat()
+            reply = next((e for e in reg_events if e["event_type"] == "nov_response_filed"
+                          and e["related_inspection_id"] == notice["related_inspection_id"]), None)
+            if (reply["date"][:10] if reply else now) > due:
+                breaches.append({"rule": "RC-04", "status": notice["status"],
+                                 "description": f"Notice {notice['event_id']} (fine USD {notice['fine_usd'] or 0:,.0f}) needed a reply by {due}; "
+                                                + (f"it was sent on {reply['date'][:10]}." if reply else "none is recorded.")})
 
         # Check SR-02 (containment > 4h)
         for rep in reports:
@@ -515,7 +579,7 @@ def get_uncontained_spills_in_area(area_name: str, days: int = 90):
     """
     with get_db() as conn:
         cur = conn.cursor()
-        cutoff = (datetime.fromisoformat("2026-10-16T23:59:59") - timedelta(days=days)).isoformat()
+        cutoff = days_ago(days)
         cur.execute('''
             SELECT mr.asset_id, mr.maintenance_id, mr.report_file, mr.containment_hours,
                    m.started_at, m.triggered_by_inspection_id, m.issue
@@ -609,7 +673,7 @@ def get_pump_jack_rca_wells(area_name: str, user_id: str = None):
                     t200_threshold = int(r["rule_value"])
                     rule_applied = True
 
-        cutoff = (datetime.fromisoformat("2026-10-16T23:59:59") - timedelta(days=365)).isoformat()
+        cutoff = days_ago(365)
         cur.execute('''
             SELECT w.asset_id, w.name, w.well_type, COUNT(*) as repair_count
             FROM maintenance m
@@ -639,7 +703,7 @@ def get_pump_jack_rca_wells(area_name: str, user_id: str = None):
 
 def get_repair_costs_this_year(asset_ids: list):
     """
-    Calculates 2026 repair costs for a list of wells.
+    Calculates this year's repair costs for a list of wells.
     """
     with get_db() as conn:
         cur = conn.cursor()
@@ -648,8 +712,8 @@ def get_repair_costs_this_year(asset_ids: list):
             cur.execute('''
                 SELECT SUM(total_cost) as total
                 FROM maintenance
-                WHERE asset_id = ? AND strftime('%Y', started_at) = '2026'
-            ''', (aid,))
+                WHERE asset_id = ? AND strftime('%Y', started_at) = ?
+            ''', (aid, str(today().year)))
             r = cur.fetchone()
             results[aid] = round(r["total"] or 0.0, 2)
         return results

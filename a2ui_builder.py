@@ -113,11 +113,25 @@ def build_a2ui(visual_type: str = None, visual_data: dict = None, answer: str = 
                     "title": visual_data.get("title", "Comparative Rankings"),
                     "categoryKey": visual_data.get("category_key", "asset_id"),
                     "valueKey": visual_data.get("value_key", "downtime_days"),
-                    "data": visual_data.get("data", [])
+                    "data": visual_data.get("data", []),
+                    "categories": visual_data.get("categories", []),
+                    "series": visual_data.get("series", [])
                 }
             }
         })
         root_children.append("ranking_chart")
+        if visual_data.get("rows"):
+            flat_components.append({
+                "id": "chart_table",
+                "component": {
+                    "DataGrid": {
+                        "title": "Figures behind the chart",
+                        "headers": visual_data.get("headers", []),
+                        "rows": visual_data["rows"]
+                    }
+                }
+            })
+            root_children.append("chart_table")
 
     elif visual_type == "map" and visual_data:
         flat_components.append({
