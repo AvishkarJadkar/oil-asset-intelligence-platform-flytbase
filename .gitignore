@@ -9,3 +9,10 @@ Thumbs.db
 asset_copilot.db
 __pycache__/
 .pytest_cache/
+
+# Local working files
+.aider*
+*.db
+*.db-shm
+*.db-wal
+scratch_*.py
