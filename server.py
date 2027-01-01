@@ -8,9 +8,13 @@ from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 
 import agent_tools
+import ingest
 from copilot_agent import CopilotEngine
 
 app = FastAPI(title="Asset Intelligence Copilot", version="1.0.0")
+
+if not os.path.exists(agent_tools.DB_PATH):
+    ingest.ingest_all("test-data/dataset", agent_tools.DB_PATH)
 
 engine = CopilotEngine()
 
@@ -51,7 +55,7 @@ def get_field_stats():
         "maintenance_jobs": maint_count,
         "reports": reports_count,
         "spills_detected": spill_count,
-        "current_date": "16 Oct 2026"
+        "current_date": agent_tools.today().strftime("%d %b %Y")
     }
 
 @app.post("/api/chat", response_model=ChatResponse)
@@ -62,7 +66,7 @@ def handle_chat(req: ChatRequest):
     # Retrieve conversation context (either passed from client or fetched from DB before saving new message)
     history = req.history
     if history is None:
-        raw_hist = agent_tools.get_user_chat_history(req.user_id, limit=8)
+        raw_hist = agent_tools.get_user_chat_history(req.user_id, limit=14)
         history = [{"role": h["role"], "content": h["content"]} for h in raw_hist]
 
     # Save user message to chat history

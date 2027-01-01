@@ -251,7 +251,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 <span class="sender-name">${senderName}</span>
                 ${role === "assistant" && a2ui ? '<span class="badge-a2ui" style="font-size:0.6rem; padding:1px 5px;">A2UI v0.9.1</span>' : ''}
             </div>
-            <span class="msg-time">Today, 16 Oct</span>
+            <span class="msg-time">${new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})}</span>
         `;
 
         content.appendChild(header);
@@ -711,6 +711,8 @@ document.addEventListener("DOMContentLoaded", () => {
             const res = await fetch('/api/stats');
             if (res.ok) {
                 const s = await res.json();
+                const elDate = document.getElementById('stat-date');
+                if (elDate && s.current_date) elDate.textContent = `(${s.current_date})`;
                 const elWells = document.getElementById('stat-wells');
                 const elInsp = document.getElementById('stat-inspections');
                 const elMaint = document.getElementById('stat-maint');

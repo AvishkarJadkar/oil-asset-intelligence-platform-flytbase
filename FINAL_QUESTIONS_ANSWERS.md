@@ -1,3 +1,5 @@
+> **Original submission, kept as a record.** Several of these answers are wrong. See "Changes since the Hack Day" in the [README](README.md).
+
 # Official Evaluation Answers: Final 11 Questions
 
 **Dataset:** Test Dataset (600 wells, 7 Operational Areas, 4 Production Teams)

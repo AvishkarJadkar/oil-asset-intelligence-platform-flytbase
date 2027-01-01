@@ -44,4 +44,4 @@ for idx, (user, q) in enumerate(test_cases, 1):
     except Exception as e:
         print(f"[{idx:02d}] FAILED: {e}")
 
-print(f"\nSummary: {passed}/{len(test_cases)} evaluation scenarios answered successfully with evidence and generative UI.")
+print(f"\nSummary: {passed}/{len(test_cases)} questions got a response. This does not check correctness; run: python -m pytest tests")

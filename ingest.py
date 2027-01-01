@@ -5,7 +5,7 @@ import glob
 import re
 from datetime import datetime
 
-DB_PATH = "copilot.db"
+from agent_tools import DB_PATH, producing_threshold, well_type_on
 
 def init_db(db_path=DB_PATH):
     conn = sqlite3.connect(db_path)
@@ -293,8 +293,7 @@ def ingest_all(data_dir="sample-data", db_path=DB_PATH):
         cur.execute('INSERT INTO docs (doc_id, category, title, content) VALUES (?, ?, ?, ?)',
                     (doc_id, "manual", f"{doc_id} Manual", content))
 
-    # Well types threshold map: T200=15, T350=20, T500=15 (default)
-    well_types_map = {}
+    well_types_map = {}  # asset_id -> well_type and type_history_json
 
     # 4. Wells metadata
     well_dirs = sorted(glob.glob(os.path.join(assets_dir, "WELL-*")))
@@ -306,7 +305,8 @@ def ingest_all(data_dir="sample-data", db_path=DB_PATH):
         if not os.path.exists(meta_path):
             continue
         meta = load_json(meta_path)
-        well_types_map[asset_id] = meta.get("well_type", "T200")
+        well_types_map[asset_id] = {"well_type": meta.get("well_type", "T200"),
+                                    "type_history_json": json.dumps(meta.get("type_history") or [])}
         
         last_insp = meta.get("last_inspection") or {}
         loc = meta.get("location") or {}
@@ -345,8 +345,7 @@ def ingest_all(data_dir="sample-data", db_path=DB_PATH):
 
     for wdir in well_dirs:
         asset_id = os.path.basename(wdir)
-        wtype = well_types_map.get(asset_id, "T200")
-        temp_threshold = 20.0 if wtype == "T350" else 15.0  # T200 and T500 use 15°C
+        well = well_types_map.get(asset_id, {"well_type": "T200"})
 
         # Inspections
         inspections = load_jsonl(os.path.join(wdir, "inspections.jsonl"))
@@ -357,7 +356,7 @@ def ingest_all(data_dir="sample-data", db_path=DB_PATH):
             producing = 0
             if amb is not None and wh is not None:
                 diff = round(wh - amb, 2)
-                if diff >= temp_threshold:
+                if diff >= producing_threshold(well_type_on(well, insp["inspected_at"])):
                     producing = 1
             
             spill = 1 if insp.get("spill_detected") else 0
